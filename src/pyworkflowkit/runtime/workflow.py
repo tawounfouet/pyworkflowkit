@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta
 from threading import RLock
 
@@ -18,6 +19,7 @@ from pyworkflowkit.diagnostics.failure import (
 from pyworkflowkit.diagnostics.inspection import RuntimeInspection, RuntimeInspector
 from pyworkflowkit.diagnostics.model import Diagnostic, DiagnosticSeverity
 from pyworkflowkit.diagnostics.recovery import RecoveryAssessment
+from pyworkflowkit.diagnostics.redaction import redact_text
 from pyworkflowkit.domain.enums import FailurePolicy
 from pyworkflowkit.errors import (
     GraphTopologyMismatchError,
@@ -1293,7 +1295,7 @@ class WorkflowRuntime:
         try:
             result = executor.execute(request)
         except Exception as exc:
-            return TaskExecutionResult(
+            result = TaskExecutionResult(
                 failure=FailureEvidence(
                     error_code=type(exc).__name__,
                     category=FailureCategory.INTERNAL,
@@ -1311,7 +1313,9 @@ class WorkflowRuntime:
             raise RuntimeInvariantError(
                 reason="executor returned a value that is not TaskExecutionResult"
             )
-        return result
+        if result.failure is None:
+            return result
+        return replace(result, failure=_redacted_failure(result.failure))
 
     def _apply_fail_fast(
         self,
@@ -1457,6 +1461,18 @@ class WorkflowRuntime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("clock.now() must return a timezone-aware datetime")
         return value
+
+
+def _redacted_failure(failure: FailureEvidence) -> FailureEvidence:
+    """Strip credentials from exception text before it becomes durable evidence."""
+
+    return replace(
+        failure,
+        message_summary=(
+            redact_text(failure.message_summary) if failure.message_summary is not None else None
+        ),
+        details=tuple((key, redact_text(value)) for key, value in failure.details),
+    )
 
 
 @contextmanager

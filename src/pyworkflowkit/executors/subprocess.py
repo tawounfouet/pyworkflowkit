@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import signal
+import sys
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +44,8 @@ from pyworkflowkit.runtime.identity import TaskAttemptId
 from pyworkflowkit.runtime.telemetry import TelemetryBridge, get_telemetry_bridge
 
 _SUBPROCESS_EXECUTOR_ID = "subprocess"
+_HAS_PROCESS_GROUPS = os.name == "posix"
+_DRAIN_TIMEOUT_SECONDS = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +406,8 @@ class SubprocessExecutor:
                 stderr=PIPE,
                 text=True,
                 encoding=command.encoding,
+                errors="replace",
+                start_new_session=_HAS_PROCESS_GROUPS,
             )
         except FileNotFoundError as exc:
             return failure_result(
@@ -435,7 +442,7 @@ class SubprocessExecutor:
                 )
             except TimeoutExpired:
                 self._terminate_process(process)
-                stdout, stderr = process.communicate()
+                stdout, stderr = self._drain(process)
                 return _known_timeout(
                     request,
                     "subprocess exceeded its deadline and was hard terminated",
@@ -508,6 +515,10 @@ class SubprocessExecutor:
                     stderr=stderr,
                 )
             )
+        except BaseException:
+            # The runtime is being interrupted: never leave the command behind.
+            self._terminate_process(process)
+            raise
         finally:
             with self._lock:
                 self._active.pop(attempt_id, None)
@@ -627,14 +638,41 @@ class SubprocessExecutor:
         return raw
 
     def _terminate_process(self, process: Popen[str]) -> None:
-        if process.poll() is not None:
+        """Terminate the command and, on POSIX, every process it started."""
+
+        if not _HAS_PROCESS_GROUPS and process.poll() is not None:
             return
-        process.terminate()
-        try:
+        _signal_process_tree(process, kill=False)
+        with suppress(TimeoutExpired):
             process.wait(timeout=self._terminate_grace_seconds)
+        # Also reaches descendants that outlived the command or ignored SIGTERM.
+        _signal_process_tree(process, kill=True)
+        process.wait()
+
+    @staticmethod
+    def _drain(process: Popen[str]) -> tuple[str, str]:
+        """Collect remaining output without waiting for a detached pipe holder."""
+
+        try:
+            return process.communicate(timeout=_DRAIN_TIMEOUT_SECONDS)
         except TimeoutExpired:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+            return "", ""
+
+
+def _signal_process_tree(process: Popen[str], *, kill: bool) -> None:
+    if sys.platform != "win32":
+        # start_new_session makes the command the leader of its own process group.
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL if kill else signal.SIGTERM)
+        return
+    if process.poll() is None:
+        if kill:
             process.kill()
-            process.wait()
+        else:
+            process.terminate()
 
 
 def _remaining_seconds(request: TaskExecutionRequest) -> float | None:

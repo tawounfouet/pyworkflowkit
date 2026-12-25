@@ -6,6 +6,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, Protocol, runtime_checkable
 
+from pyworkflowkit.diagnostics.redaction import redact_text, redacted_traceback
 from pyworkflowkit.runtime.context import CorrelationContext
 
 
@@ -293,7 +294,7 @@ class OpenTelemetryBridge:
 
             span = trace.get_current_span()
             if span and span.is_recording():
-                resolved_msg = message or error_code
+                resolved_msg = redact_text(message or error_code)
                 attrs: dict[str, Any] = {
                     "error": True,
                     "error.code": error_code,
@@ -315,8 +316,14 @@ class OpenTelemetryBridge:
         try:
             from opentelemetry.trace import Status, StatusCode
 
-            span.record_exception(exc, attributes=dict(attributes) if attributes else None)
-            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            # Overrides the raw message and stack trace that the SDK would export.
+            redacted: dict[str, Any] = {
+                **(attributes or {}),
+                "exception.message": redact_text(str(exc)),
+                "exception.stacktrace": redacted_traceback(exc),
+            }
+            span.record_exception(exc, attributes=redacted)
+            span.set_status(Status(StatusCode.ERROR, redact_text(str(exc))))
         except Exception:  # nosec B110 - telemetry must never disrupt execution
             pass
 

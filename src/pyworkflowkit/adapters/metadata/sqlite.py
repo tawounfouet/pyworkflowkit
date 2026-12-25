@@ -10,6 +10,7 @@ from typing import Any, Self
 from sqlalchemy import URL, Engine, create_engine, event
 from sqlalchemy.orm import sessionmaker
 
+from pyworkflowkit._sqlite import configure_sqlite_connection
 from pyworkflowkit.adapters.metadata.sqlalchemy import DB_SCHEMA, SqlAlchemyMetadataStore
 from pyworkflowkit.migrations import upgrade_database
 
@@ -46,14 +47,11 @@ def create_sqlite_engine(settings: SQLiteSettings) -> Engine:
         connection_record: Any,
     ) -> None:
         del connection_record
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("PRAGMA foreign_keys = ON")
-            cursor.execute(f"PRAGMA busy_timeout = {settings.busy_timeout_ms}")
-            if settings.wal:
-                cursor.execute("PRAGMA journal_mode = WAL")
-        finally:
-            cursor.close()
+        configure_sqlite_connection(
+            dbapi_connection,
+            busy_timeout_ms=settings.busy_timeout_ms,
+            wal=settings.wal,
+        )
 
     return engine
 

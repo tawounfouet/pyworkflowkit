@@ -6,10 +6,10 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from alembic.runtime.migration import MigrationContext
 from sqlalchemy import Engine
 
 from pyworkflowkit.errors import MigrationCompatibilityError
+from pyworkflowkit.migrations._version_table import read_revision
 from pyworkflowkit.migrations.contract import (
     MIGRATION_HISTORY,
     is_supported_database_revision,
@@ -60,8 +60,7 @@ def current_revision(engine: Engine) -> str | None:
     """Return the current Alembic revision for an engine."""
 
     with engine.connect() as connection:
-        context = MigrationContext.configure(connection)
-        return context.get_current_revision()
+        return read_revision(connection)
 
 
 __all__ = [
