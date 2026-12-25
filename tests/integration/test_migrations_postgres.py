@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from uuid import UUID
 
 import pytest
-from sqlalchemy import MetaData, Table, insert, inspect, text
+from sqlalchemy import Engine, MetaData, Table, insert, inspect, text
 
 from pyworkflowkit.adapters.metadata.postgres import (
     PostgresMetadataStore,
@@ -16,6 +17,7 @@ from pyworkflowkit.adapters.metadata.postgres import (
 )
 from pyworkflowkit.domain.ids import ArtifactId, TaskRunId, WorkflowRunId
 from pyworkflowkit.domain.values import ArtifactReference
+from pyworkflowkit.errors import MigrationCompatibilityError
 from pyworkflowkit.migrations import MIGRATION_HEAD_REVISION, current_revision, upgrade_database
 
 POSTGRES_DSN = os.environ.get("PYWORKFLOWKIT_TEST_POSTGRES_DSN")
@@ -251,3 +253,70 @@ def test_postgres_historical_upgrade_preserves_data_and_accepts_current_writes(
         assert store.list_artifacts(TaskRunId(LEGACY_TASK_RUN_ID)) == (artifact,)
 
     engine.dispose()
+
+
+@pytest.fixture
+def postgres() -> Iterator[Engine]:
+    engine = create_postgres_engine(PostgresSettings(dsn=_dsn()))
+    _reset_postgres_schema(engine)
+    yield engine
+    _reset_postgres_schema(engine)
+    engine.dispose()
+
+
+def _set_public_revision(engine: Engine, revision: str) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            text("CREATE TABLE public.alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+        )
+        connection.execute(
+            text("INSERT INTO public.alembic_version VALUES (:revision)"), {"revision": revision}
+        )
+
+
+def _public_revisions(engine: Engine) -> list[str]:
+    with engine.connect() as connection:
+        return list(connection.scalars(text("SELECT version_num FROM public.alembic_version")))
+
+
+def test_postgres_store_ignores_the_host_application_alembic_table(postgres: Engine) -> None:
+    _set_public_revision(postgres, "host_app_rev")
+
+    assert current_revision(postgres) is None
+    upgrade_database(postgres)
+
+    assert current_revision(postgres) == MIGRATION_HEAD_REVISION
+    assert _public_revisions(postgres) == ["host_app_rev"]
+    assert "alembic_version" in inspect(postgres).get_table_names(schema="pyworkflowkit")
+
+
+@pytest.mark.parametrize("legacy_revision", ["0003_retry_eligible_at", MIGRATION_HEAD_REVISION])
+def test_postgres_adopts_the_version_table_written_by_earlier_releases(
+    postgres: Engine, legacy_revision: str
+) -> None:
+    upgrade_database(postgres, legacy_revision)
+    with postgres.begin() as connection:
+        connection.execute(text("DROP TABLE pyworkflowkit.alembic_version"))
+    _set_public_revision(postgres, legacy_revision)
+    assert current_revision(postgres) == legacy_revision
+
+    upgrade_database(postgres)
+    assert current_revision(postgres) == MIGRATION_HEAD_REVISION
+    upgrade_database(postgres)
+    assert _public_revisions(postgres) == [legacy_revision]
+
+
+def test_postgres_rejects_a_legacy_database_from_a_newer_release(postgres: Engine) -> None:
+    upgrade_database(postgres)
+    with postgres.begin() as connection:
+        connection.execute(text("DROP TABLE pyworkflowkit.alembic_version"))
+    _set_public_revision(postgres, "9999_future")
+    with pytest.raises(MigrationCompatibilityError, match="9999_future"):
+        upgrade_database(postgres)
+
+
+def test_concurrent_first_use_of_a_postgres_database(
+    postgres: Engine, bootstrap_concurrently: Callable[[str, str], list[str]]
+) -> None:
+    assert bootstrap_concurrently("postgres", _dsn()) == []
+    assert current_revision(postgres) == MIGRATION_HEAD_REVISION

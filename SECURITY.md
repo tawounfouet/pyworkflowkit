@@ -1,6 +1,6 @@
 # Security Policy
 
-PyWorkflowKit 2.1.x is the current supported stable release line. The 2.1.0 runtime tag is qualified; public GitHub Release/PyPI publication is tracked separately by release engineering.
+PyWorkflowKit 2.1.x is the current supported stable release line. Always run the latest 2.1.x patch release.
 
 ## Security model
 

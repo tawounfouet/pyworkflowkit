@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -277,3 +278,79 @@ def test_abandon_run_closes_a_run_killed_at_any_durable_write(cancel_first: bool
             resumed = runtime.resume_run(run_id, workflow)
             assert resumed.status is WorkflowRunStatus.SUCCEEDED
     assert crash_points > 15
+
+
+def test_abandon_run_rejects_an_invalid_identifier() -> None:
+    runtime = WorkflowRuntime(executor=InlineExecutor(), metadata=InMemoryMetadataStore())
+    with pytest.raises(TypeError, match="WorkflowRunId"):
+        runtime.abandon_run(42)  # type: ignore[arg-type]
+
+
+def test_interrupt_names_the_run_when_the_store_cannot_close_it() -> None:
+    store = DyingStore(100)
+
+    def interrupted() -> None:
+        store.left = 0
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        WorkflowRuntime(executor=InlineExecutor(), metadata=store).run(
+            WorkflowDefinition(
+                name="no-close", tasks=(TaskDefinition(key="task", workload=interrupted),)
+            )
+        )
+    (note,) = caught.value.__notes__
+    assert str(_only_run(store).run_id) in note
+    assert "abandon_run" in note
+
+
+INTERRUPTED_SCRIPT = textwrap.dedent(
+    """
+    import pathlib, sys, time
+    from pyworkflowkit.authoring import RegisteredWorkload, TaskDefinition, WorkflowDefinition
+    from pyworkflowkit.executors.process import ProcessExecutor
+    from pyworkflowkit.executors.subprocess import SubprocessCommand, SubprocessExecutor
+    from pyworkflowkit.persistence import SQLiteMetadataStore
+    from pyworkflowkit.runtime import WorkflowRuntime
+
+    CHILD = "import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch(); time.sleep(60)"
+
+    def sleeper():
+        pathlib.Path(sys.argv[2]).touch()
+        time.sleep(60)
+
+    if __name__ == "__main__":
+        if sys.argv[3] == "process":
+            executor = ProcessExecutor({"sleep": sleeper})
+            workload = RegisteredWorkload("sleep", executor_key="process")
+        else:
+            executor = SubprocessExecutor()
+            workload = SubprocessCommand((sys.executable, "-c", CHILD, sys.argv[2]))
+        WorkflowRuntime(executor=executor, metadata=SQLiteMetadataStore(sys.argv[1])).run(
+            WorkflowDefinition(name="x", tasks=(TaskDefinition(key="sleep", workload=workload),))
+        )
+    """
+)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires SIGINT")
+@pytest.mark.parametrize("kind", ["process", "subprocess"])
+def test_ctrl_c_stops_the_child_and_closes_the_run(tmp_path: Path, kind: str) -> None:
+    script, database, started = (tmp_path / name for name in ("run.py", "db.sqlite3", "started"))
+    script.write_text(INTERRUPTED_SCRIPT)
+    process = subprocess.Popen(
+        [sys.executable, str(script), str(database), str(started), kind],
+        stderr=subprocess.PIPE,
+    )
+    while not started.exists() and process.poll() is None:
+        time.sleep(0.01)
+    process.send_signal(signal.SIGINT)
+
+    # Returns only once every holder of the stderr pipe, children included, is gone.
+    stderr = process.communicate(timeout=30)[1]
+    assert b"KeyboardInterrupt" in stderr
+    with SQLiteMetadataStore(database) as store:
+        (run,) = store.list_workflow_runs()
+    assert run.status is WorkflowRunStatus.FAILED
+    assert run.failure is not None
+    assert run.failure.error_code == "PWK-RUN-INTERRUPTED"

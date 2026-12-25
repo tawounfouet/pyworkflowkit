@@ -8,6 +8,44 @@ The project follows Semantic Versioning for released package lines and PEP 440 f
 
 No unreleased changes.
 
+## 2.1.2 - 2026-12-25
+
+Corrective release. No database migration, no breaking API change.
+
+### Fixed
+
+- A cancellation confirmed during a retry backoff no longer starts another attempt, and a
+  task that fails after a cancellation request closes the run as `CANCELLED` instead of
+  leaving it open.
+- `cancel()` no longer races the thread that drives the run: cancelling an active
+  subprocess raised `MetadataConflictError` with a SQLite store.
+- `async def` handlers are rejected by the inline, thread, process and subprocess
+  executors, including through `pwk run`. They were reported as successful without ever
+  running.
+- Ctrl+C and `SystemExit` close the run (`PWK-RUN-INTERRUPTED`), which can then be resumed.
+- `prune_runs` deletes runs that never started an attempt; they were counted but kept.
+- A subprocess timeout, cancellation or interruption kills the whole process tree (POSIX).
+- Undecodable subprocess output is decoded with replacement characters instead of failing a
+  command that exited with 0.
+- Several processes can create the same SQLite or PostgreSQL database at the same time.
+- On PostgreSQL, `alembic_version` lives in the `pyworkflowkit` schema and no longer
+  collides with the Alembic history of a host application.
+- Credentials found in exception messages, failure details and OpenTelemetry exceptions are
+  redacted before they are stored or exported.
+- `TaskDefinition` works on Python 3.12.3, the default of Ubuntu 24.04, where creating any
+  task raised `TypeError: cannot create weak reference`.
+- Retention tests no longer depend on the current date.
+
+### Added
+
+- `WorkflowRuntime.abandon_run()` closes a run whose process died, so that `resume_run`
+  accepts it.
+
+### Changed
+
+- `typer>=0.15.4`: earlier versions satisfied the declared range but broke the CLI.
+- README: corrected CLI options, retry semantics and the `pg_dump` example.
+
 ## 2.1.1 - 2026-10-04
 
 Patch release closing the post-`v2.1.0` release-engineering audit while preserving the

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import shlex
 import tomllib
 from pathlib import Path
 
+from typer.main import get_command
+
+from pyworkflowkit.cli import app
 from pyworkflowkit.cli_contract import CLI_COMMANDS, CLI_MACHINE_CONTRACT_VERSION
 from pyworkflowkit.states import WorkflowRunStatus
 
@@ -27,9 +31,11 @@ def test_release_evidence_matches_package_and_cli_contract() -> None:
 
     assert evidence["target_version"] == pyproject["project"]["version"]
     assert evidence["qualified_version"] == "2.1.0"
-    assert evidence["target_tag"] == "v2.1.1"
+    assert evidence["target_tag"] == "v2.1.2"
     assert (ROOT / "docs" / "releases" / "2.1.1.md").is_file()
+    assert (ROOT / "docs" / "releases" / "2.1.2.md").is_file()
     assert "## 2.1.1 - 2026-10-04" in _read("CHANGELOG.md")
+    assert "## 2.1.2 - 2026-12-25" in _read("CHANGELOG.md")
     cli = evidence["cli_machine_contract"]
     assert isinstance(cli, dict)
     assert cli["version"] == CLI_MACHINE_CONTRACT_VERSION
@@ -60,13 +66,13 @@ def test_current_docs_do_not_reintroduce_obsolete_release_claims() -> None:
     agents = _read("AGENTS.md")
     claude = _read("CLAUDE.md")
 
-    assert "PyWorkflowKit 2.1.1 is the current stable release line" in readme
+    assert "PyWorkflowKit 2.1.2 is the current stable release line" in readme
     assert "PyWorkflowKit 2.0.0 is stable" not in readme
     assert "0.5.x is the current stable release line" not in security
     assert "57/57" not in agents
     assert "57/57" not in claude
-    assert "Current release target: 2.1.1" in agents
-    assert "Current release target: 2.1.1" in claude
+    assert "Current release target: 2.1.2" in agents
+    assert "Current release target: 2.1.2" in claude
     assert "3.14" not in agents
     assert "3.14" not in claude
 
@@ -81,6 +87,20 @@ def test_readme_primary_quickstart_is_executable() -> None:
 
     result = namespace["result"]
     assert result.status is WorkflowRunStatus.SUCCEEDED
+
+
+def test_readme_cli_examples_only_use_existing_options() -> None:
+    commands = [line for line in _read("README.md").splitlines() if line.startswith("pwk ")]
+    assert len(commands) >= 7
+
+    for line in commands:
+        command = get_command(app)
+        arguments = shlex.split(line)[1:]
+        while subcommands := getattr(command, "commands", None):
+            command = subcommands[arguments.pop(0)]
+        available = {name for parameter in command.params for name in parameter.opts}
+        used = {argument for argument in arguments if argument.startswith("--")}
+        assert used <= available, line
 
 
 def test_release_workflows_do_not_use_mutable_major_action_refs_or_latest_uv() -> None:
