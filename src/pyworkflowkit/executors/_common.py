@@ -5,6 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from inspect import Parameter, Signature, signature
 
+from pyworkflowkit._async_guard import (
+    ASYNC_HANDLER_ERROR_CODE,
+    ASYNC_HANDLER_SUMMARY,
+    discard_async_result,
+)
 from pyworkflowkit.authoring.workloads import RegisteredWorkload
 from pyworkflowkit.diagnostics.failure import (
     FailureCategory,
@@ -66,6 +71,16 @@ def invoke_handler(
             source_component=source_component,
             summary=str(exc) or type(exc).__name__,
         )
+    if discard_async_result(raw):
+        return failure_result(
+            request,
+            error_code=ASYNC_HANDLER_ERROR_CODE,
+            category=FailureCategory.CONTRACT_VIOLATION,
+            retryability=Retryability.NON_RETRYABLE,
+            uncertainty=OutcomeUncertainty.KNOWN,
+            source_component=source_component,
+            summary=ASYNC_HANDLER_SUMMARY,
+        )
     if isinstance(raw, TaskExecutionResult):
         return raw
     return TaskExecutionResult(output=raw)
@@ -126,8 +141,11 @@ def _can_bind(handler_signature: Signature, *args: object) -> bool:
 
 
 __all__ = [
+    "ASYNC_HANDLER_ERROR_CODE",
+    "ASYNC_HANDLER_SUMMARY",
     "PythonHandler",
     "bound_context",
+    "discard_async_result",
     "failure_result",
     "invoke_handler",
     "resolve_handler",

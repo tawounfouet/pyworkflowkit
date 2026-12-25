@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta
 from threading import RLock
 
@@ -17,6 +19,7 @@ from pyworkflowkit.diagnostics.failure import (
 from pyworkflowkit.diagnostics.inspection import RuntimeInspection, RuntimeInspector
 from pyworkflowkit.diagnostics.model import Diagnostic, DiagnosticSeverity
 from pyworkflowkit.diagnostics.recovery import RecoveryAssessment
+from pyworkflowkit.diagnostics.redaction import redact_text
 from pyworkflowkit.domain.enums import FailurePolicy
 from pyworkflowkit.errors import (
     GraphTopologyMismatchError,
@@ -55,7 +58,7 @@ from pyworkflowkit.runtime.evidence import (
     TaskOutputCheckpoint,
     normalize_json_value,
 )
-from pyworkflowkit.runtime.identity import TaskAttemptId, WorkflowRunId
+from pyworkflowkit.runtime.identity import TaskAttemptId, TaskRunId, WorkflowRunId
 from pyworkflowkit.runtime.reconciliation import (
     ExternalRunVerifier,
     ExternalRunVerifierRegistry,
@@ -82,7 +85,20 @@ from pyworkflowkit.states import (
     WorkflowRunStateMachine,
     WorkflowRunStatus,
 )
-from pyworkflowkit.states.enums import TASK_RUN_TERMINAL_STATUSES
+from pyworkflowkit.states.enums import TASK_ATTEMPT_TERMINAL_STATUSES, TASK_RUN_TERMINAL_STATUSES
+
+_CANCELLATION_STOP_STATUSES = frozenset(
+    {
+        WorkflowRunStatus.CANCELLATION_REQUESTED,
+        WorkflowRunStatus.CANCELLED,
+        # cancel() called from a runtime that does not own the execution.
+        WorkflowRunStatus.UNKNOWN_OUTCOME,
+    }
+)
+
+# Built-in execution modes whose work is finished or killed once execute() has
+# unwound. Anything else may outlive an interruption of the runtime.
+_INTERRUPTIBLE_EXECUTION_MODES = frozenset({"current_process", "child_process", "external_process"})
 
 
 class WorkflowRuntime:
@@ -140,6 +156,9 @@ class WorkflowRuntime:
         )
         self._active_requests: dict[TaskAttemptId, TaskExecutionRequest] = {}
         self._active_requests_lock = RLock()
+        # One lock per executing run: the driving thread holds it while it persists state and
+        # releases it while work executes or waits, so cancel() never interleaves its writes.
+        self._executing_runs: dict[WorkflowRunId, RLock] = {}
 
     @property
     def telemetry(self) -> TelemetryBridge:
@@ -370,6 +389,119 @@ class WorkflowRuntime:
         reused_keys: frozenset[str],
         diagnostics: list[Diagnostic],
     ) -> WorkflowResult:
+        run_lock = RLock()
+        with self._active_requests_lock:
+            self._executing_runs[run.run_id] = run_lock
+        try:
+            with run_lock:
+                try:
+                    return self._drive_plan_tasks(
+                        run=run,
+                        plan=plan,
+                        bound_correlation=bound_correlation,
+                        outputs=outputs,
+                        reused_keys=reused_keys,
+                        diagnostics=diagnostics,
+                        run_lock=run_lock,
+                    )
+                except Exception:
+                    raise
+                except BaseException as exc:  # KeyboardInterrupt, SystemExit
+                    try:
+                        self._close_interrupted_run(run.run_id, plan=plan, interruption=exc)
+                    except Exception as close_error:
+                        exc.add_note(
+                            f"pyworkflowkit could not close run {run.run_id} "
+                            f"({type(close_error).__name__}); use WorkflowRuntime.abandon_run()"
+                        )
+                    raise
+        finally:
+            with self._active_requests_lock:
+                self._executing_runs.pop(run.run_id, None)
+
+    def _run_guard(self, run_id: WorkflowRunId) -> AbstractContextManager[object]:
+        with self._active_requests_lock:
+            return self._executing_runs.get(run_id) or nullcontext()
+
+    def _close_interrupted_run(
+        self,
+        run_id: WorkflowRunId,
+        *,
+        plan: ExecutionPlan,
+        interruption: BaseException,
+    ) -> None:
+        """Persist an honest final state before an interruption leaves the runtime."""
+
+        entries = {entry.key: entry for entry in plan.tasks}
+        for task_run in self._metadata.list_task_runs(run_id):
+            if task_run.status is not TaskRunStatus.RUNNING:
+                continue
+            attempts = self._metadata.list_task_attempts(task_run.task_run_id)
+            if not attempts or attempts[-1].status in TASK_ATTEMPT_TERMINAL_STATUSES:
+                continue
+            requirement = entries[task_run.task_key].executor_requirement
+            modes = self._executors.resolve(requirement.executor_key).descriptor.execution_modes
+            if modes and _INTERRUPTIBLE_EXECUTION_MODES.issuperset(modes):
+                continue
+            self._transition_attempt(attempts[-1], TaskAttemptStatus.UNKNOWN_OUTCOME)
+            self._transition_task(task_run, TaskRunStatus.UNKNOWN_OUTCOME)
+            run = self._metadata.get_workflow_run(run_id)
+            if run.status in {
+                WorkflowRunStatus.RUNNING,
+                WorkflowRunStatus.CANCELLATION_REQUESTED,
+            }:
+                self._transition_workflow(run, WorkflowRunStatus.UNKNOWN_OUTCOME)
+            return
+
+        self._reconciliation.abandon(
+            run_id,
+            error_code="PWK-RUN-INTERRUPTED",
+            message=f"workflow execution was interrupted by {type(interruption).__name__}",
+        )
+
+    def _finish_if_cancelled(
+        self,
+        run_id: WorkflowRunId,
+        *,
+        outputs: Mapping[str, object],
+        diagnostics: Sequence[Diagnostic],
+        failure: FailureEvidence | None = None,
+    ) -> WorkflowResult | None:
+        """Close the run as CANCELLED when a cancellation was requested meanwhile."""
+
+        run = self._metadata.get_workflow_run(run_id)
+        if run.status not in _CANCELLATION_STOP_STATUSES:
+            return None
+        task_runs = self._metadata.list_task_runs(run_id)
+        if run.status is WorkflowRunStatus.UNKNOWN_OUTCOME and not any(
+            task_run.status is TaskRunStatus.CANCELLED
+            or task_run.status not in TASK_RUN_TERMINAL_STATUSES
+            for task_run in task_runs
+        ):
+            # The cancellation was not confirmed and every task finished: keep that truth.
+            return None
+        for task_run in task_runs:
+            if task_run.status not in TASK_RUN_TERMINAL_STATUSES:
+                self._transition_task(task_run, TaskRunStatus.CANCELLED)
+        if run.status is not WorkflowRunStatus.CANCELLED:
+            self._transition_workflow(run, WorkflowRunStatus.CANCELLED, failure=failure)
+        return self._build_result(
+            run_id=run_id,
+            outputs=outputs,
+            diagnostics=tuple(diagnostics),
+        )
+
+    def _drive_plan_tasks(
+        self,
+        *,
+        run: WorkflowRun,
+        plan: ExecutionPlan,
+        bound_correlation: CorrelationContext,
+        outputs: dict[str, object],
+        reused_keys: frozenset[str],
+        diagnostics: list[Diagnostic],
+        run_lock: RLock,
+    ) -> WorkflowResult:
         run_id = run.run_id
         failed_entry: TaskPlanEntry | None = None
         failure: FailureEvidence | None = None
@@ -377,6 +509,10 @@ class WorkflowRuntime:
         for entry in plan.tasks:
             if entry.key in reused_keys:
                 continue
+
+            cancelled = self._finish_if_cancelled(run_id, outputs=outputs, diagnostics=diagnostics)
+            if cancelled is not None:
+                return cancelled
 
             persisted_runs = {
                 value.task_key: value for value in self._metadata.list_task_runs(run_id)
@@ -458,7 +594,8 @@ class WorkflowRuntime:
                         executor_type=entry.executor_requirement.executor_key,
                     ):
                         try:
-                            result = self._execute(request)
+                            with _released(run_lock):
+                                result = self._execute(request)
                         finally:
                             self._forget_active_request(attempt.attempt_id)
 
@@ -509,15 +646,11 @@ class WorkflowRuntime:
                         if checkpoint_diagnostic is not None:
                             diagnostics.append(checkpoint_diagnostic)
 
-                        run = self._metadata.get_workflow_run(run_id)
-                        if run.status is WorkflowRunStatus.CANCELLATION_REQUESTED:
-                            self._cancel_not_started_tasks(run_id)
-                            self._transition_workflow(run, WorkflowRunStatus.CANCELLED)
-                            return self._build_result(
-                                run_id=run_id,
-                                outputs=outputs,
-                                diagnostics=tuple(diagnostics),
-                            )
+                        cancelled = self._finish_if_cancelled(
+                            run_id, outputs=outputs, diagnostics=diagnostics
+                        )
+                        if cancelled is not None:
+                            return cancelled
                         break
 
                     failure = result.failure
@@ -555,16 +688,18 @@ class WorkflowRuntime:
                             uncertain_attempt_status,
                             failure=failure,
                         )
-                        self._transition_task(
-                            current,
-                            TaskRunStatus.UNKNOWN_OUTCOME,
-                            failure=failure,
-                        )
-                        self._transition_workflow(
-                            run,
-                            WorkflowRunStatus.UNKNOWN_OUTCOME,
-                            failure=failure,
-                        )
+                        if current.status is not TaskRunStatus.UNKNOWN_OUTCOME:
+                            self._transition_task(
+                                current,
+                                TaskRunStatus.UNKNOWN_OUTCOME,
+                                failure=failure,
+                            )
+                        if run.status is not WorkflowRunStatus.UNKNOWN_OUTCOME:
+                            self._transition_workflow(
+                                run,
+                                WorkflowRunStatus.UNKNOWN_OUTCOME,
+                                failure=failure,
+                            )
                         self._telemetry.record_failure(
                             error_code=failure.error_code,
                             message=failure.message_summary,
@@ -589,6 +724,11 @@ class WorkflowRuntime:
                     )
 
                     if evaluation.decision is RetryDecision.RETRY:
+                        cancelled = self._finish_if_cancelled(
+                            run_id, outputs=outputs, diagnostics=diagnostics
+                        )
+                        if cancelled is not None:
+                            return cancelled
                         diagnostics.append(
                             _diagnostic(
                                 "PWK-RETRY-SCHEDULED",
@@ -605,7 +745,13 @@ class WorkflowRuntime:
                             )
                         )
                         if evaluation.delay_seconds:
-                            self._retry_waiter.wait(evaluation.delay_seconds)
+                            with _released(run_lock):
+                                self._retry_waiter.wait(evaluation.delay_seconds)
+                            cancelled = self._finish_if_cancelled(
+                                run_id, outputs=outputs, diagnostics=diagnostics
+                            )
+                            if cancelled is not None:
+                                return cancelled
                         continue
 
                     task_terminal_status = (
@@ -651,6 +797,11 @@ class WorkflowRuntime:
                 error_code=failure.error_code if failure else "PWK-WORKFLOW-FAILED",
                 message=failure.message_summary if failure else "workflow execution failed",
             )
+            cancelled = self._finish_if_cancelled(
+                run_id, outputs=outputs, diagnostics=diagnostics, failure=failure
+            )
+            if cancelled is not None:
+                return cancelled
             if plan.failure_policy is not FailurePolicy.FAIL_FAST:
                 raise RuntimeInvariantError(
                     reason=f"unsupported failure policy {plan.failure_policy.value}"
@@ -765,7 +916,38 @@ class WorkflowRuntime:
             raise TypeError("workflow_run_id must be a WorkflowRunId")
         return self._reconciliation.reconcile(workflow_run_id)
 
+    def abandon_run(self, workflow_run_id: WorkflowRunId | str) -> WorkflowRunStatus:
+        """Close a run whose process is gone so that ``resume_run`` accepts it.
+
+        Call this only once you know that the run is no longer executing anywhere:
+        after a crash, a SIGKILL or a host loss. The attempt in flight is recorded as
+        FAILED (``PWK-RUN-ABANDONED``), work that never started is CANCELLED, finished
+        tasks keep their outcome, and the resulting terminal run status is returned.
+        """
+
+        if isinstance(workflow_run_id, str):
+            workflow_run_id = WorkflowRunId.parse(workflow_run_id)
+        if not isinstance(workflow_run_id, WorkflowRunId):
+            raise TypeError("workflow_run_id must be a WorkflowRunId or str")
+        with self._active_requests_lock:
+            executing = workflow_run_id in self._executing_runs
+        if executing:
+            raise RuntimeInvariantError(
+                reason=(
+                    f"run {workflow_run_id} is still executing in this runtime; cancel it instead"
+                )
+            )
+        return self._reconciliation.abandon(
+            workflow_run_id,
+            error_code="PWK-RUN-ABANDONED",
+            message="workflow run was abandoned after its process stopped",
+        )
+
     def cancel(self, workflow_run_id: WorkflowRunId) -> CancellationResult:
+        with self._run_guard(workflow_run_id):
+            return self._cancel_run(workflow_run_id)
+
+    def _cancel_run(self, workflow_run_id: WorkflowRunId) -> CancellationResult:
         run = self._metadata.get_workflow_run(workflow_run_id)
         if run.status in {
             WorkflowRunStatus.SUCCEEDED,
@@ -834,13 +1016,20 @@ class WorkflowRuntime:
         )
 
     def cancel_task(self, task_run_id: object) -> CancellationResult:
-        from pyworkflowkit.runtime.identity import TaskRunId
-
         if not isinstance(task_run_id, TaskRunId):
             raise TypeError("task_run_id must be a TaskRunId")
 
+        workflow_run_id = self._metadata.get_task_run(task_run_id).workflow_run_id
+        with self._run_guard(workflow_run_id):
+            return self._cancel_task_run(task_run_id, workflow_run_id=workflow_run_id)
+
+    def _cancel_task_run(
+        self,
+        task_run_id: TaskRunId,
+        *,
+        workflow_run_id: WorkflowRunId,
+    ) -> CancellationResult:
         task_run = self._metadata.get_task_run(task_run_id)
-        workflow_run_id = task_run.workflow_run_id
 
         if task_run.status in {
             TaskRunStatus.SUCCEEDED,
@@ -1106,7 +1295,7 @@ class WorkflowRuntime:
         try:
             result = executor.execute(request)
         except Exception as exc:
-            return TaskExecutionResult(
+            result = TaskExecutionResult(
                 failure=FailureEvidence(
                     error_code=type(exc).__name__,
                     category=FailureCategory.INTERNAL,
@@ -1124,7 +1313,9 @@ class WorkflowRuntime:
             raise RuntimeInvariantError(
                 reason="executor returned a value that is not TaskExecutionResult"
             )
-        return result
+        if result.failure is None:
+            return result
+        return replace(result, failure=_redacted_failure(result.failure))
 
     def _apply_fail_fast(
         self,
@@ -1270,6 +1461,29 @@ class WorkflowRuntime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("clock.now() must return a timezone-aware datetime")
         return value
+
+
+def _redacted_failure(failure: FailureEvidence) -> FailureEvidence:
+    """Strip credentials from exception text before it becomes durable evidence."""
+
+    return replace(
+        failure,
+        message_summary=(
+            redact_text(failure.message_summary) if failure.message_summary is not None else None
+        ),
+        details=tuple((key, redact_text(value)) for key, value in failure.details),
+    )
+
+
+@contextmanager
+def _released(lock: RLock) -> Iterator[None]:
+    """Release a lock held once by the current thread for the duration of the block."""
+
+    lock.release()
+    try:
+        yield
+    finally:
+        lock.acquire()
 
 
 def _bind_workflow_correlation(

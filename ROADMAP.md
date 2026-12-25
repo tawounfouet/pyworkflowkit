@@ -31,9 +31,10 @@ pyworkflowkit
 ## 2. Statut Actuel du Projet
 
 - **Tag historique qualifié** : `v2.1.0` — conservé immuable.
-- **Cible de publication** : `2.1.1`, patch de remédiation release-engineering sans changement comportemental du runtime.
+- **Dernière version publiée** : `2.1.1` (GitHub Release et PyPI, 2026-10-04).
+- **Cible de publication** : `2.1.2`, version corrective : annulation, tâches `async def`, reprise après crash, purge, sous-processus, initialisation des bases et masquage des secrets.
 - **Baseline remédiée de `main`** : commit `2bbbc50b9f348bbb6a0c614af1893cc2bc0415fc`, `1748 passed / 28 skipped / 0 failed` sur Python 3.11, 3.12 et 3.13 sous `ubuntu-latest`, CI verte et Release Qualification `30/30`.
-- **Phase en cours** : qualification exacte de `2.1.1` avant tag, GitHub Release, PyPI et fresh-install smoke.
+- **Phase en cours** : qualification exacte de `2.1.2` avant tag, GitHub Release, PyPI et fresh-install smoke.
 - **Conception & Plans** : LOT-29 à LOT-37 terminés ; LOT-38 reste ouvert jusqu'à la preuve installée depuis PyPI.
 
 ---

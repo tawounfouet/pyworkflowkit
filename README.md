@@ -4,7 +4,7 @@
 
 PyWorkflowKit is an embedded, resilient Python workflow engine for defining, validating, planning, executing, persisting, inspecting, and evidencing generic dependency graphs of trusted Python workloads without requiring a scheduler, server daemon, worker cluster, or heavy orchestration platform.
 
-> Status: **PyWorkflowKit 2.1.1 is the current stable release line.** It preserves the 2.1 runtime contracts while incorporating the post-2.1.0 release-engineering remediation. Public publication is accepted only after exact-tag qualification and trusted-publishing gates pass.
+> Status: **PyWorkflowKit 2.1.2 is the current stable release line.** It keeps the 2.1 contracts and fixes cancellation, `async def` handlers, crash recovery, pruning and database bootstrap. Public publication is accepted only after exact-tag qualification and trusted-publishing gates pass.
 
 ---
 
@@ -12,7 +12,7 @@ PyWorkflowKit is an embedded, resilient Python workflow engine for defining, val
 
 - **Zero Heavy Infrastructure**: Run resilient multi-step DAGs inside existing applications, serverless functions, notebooks, or CLI scripts without Redis, RabbitMQ, Celery, or Airflow.
 - **Deterministic & Auditable**: Topologically planned execution with immutable manifests, execution event journals, and dependency lineage.
-- **Fail-Safe & Selective Resume**: Safe failure isolation, non-blocking retry policies, and granular resumption of failed runs from portable checkpoints.
+- **Fail-Safe & Selective Resume**: Safe failure isolation, bounded retry policies, and granular resumption of failed runs from portable checkpoints.
 - **Plug-and-Play Extensibility**: Modular executors (Inline, Subprocess, Thread, Async, Process), metadata stores (Memory, SQLite, PostgreSQL), and telemetry bridges.
 - **Native Distributed Tracing**: 3-level span hierarchy (Workflow → Task → Attempt) with W3C `TRACEPARENT` propagation to external subprocesses.
 
@@ -134,7 +134,7 @@ from pyworkflowkit.persistence import SQLiteMetadataStore
 # Define an external shell-free command
 backup_task = TaskDefinition(
     key="db_backup",
-    workload=SubprocessCommand(argv=("pg_dump", "-Fc", "production_db")),
+    workload=SubprocessCommand(argv=("pg_dump", "-Fc", "-f", "backup.dump", "production_db")),
 )
 
 workflow = WorkflowDefinition(name="maintenance", tasks=(backup_task,))
@@ -147,11 +147,34 @@ runtime = WorkflowRuntime(
 result = runtime.run(workflow)
 ```
 
+Captured output is text: send binary output to a file, as above.
+
+### 3. Execution model
+
+- A run executes its tasks **one at a time**, in topological order, in the calling thread. The executor chooses where a task runs, not how many run together.
+- An exception raised by a handler is a final failure. A `RetryPolicy` only retries failures reported as retryable: executor timeouts, or a `TaskExecutionResult` whose `FailureEvidence` is `RETRYABLE`. The wait between two attempts blocks the calling thread.
+- `async def` handlers need `AsyncExecutor`. Other executors reject them with `PWK-ASYNC-HANDLER-UNSUPPORTED`.
+
+### 4. Resume after a failure, an interruption or a crash
+
+```python
+result = runtime.resume_run(run_id, workflow)
+```
+
+`resume_run` accepts failed, cancelled and timed-out runs. Ctrl+C closes the run by itself. When the process was killed, the run is still recorded as running: once you are sure that it no longer executes anywhere, close it first.
+
+```python
+runtime.abandon_run(run_id)
+result = runtime.resume_run(run_id, workflow)
+```
+
 ---
 
 ## Command Line Interface (`pwk`)
 
-PyWorkflowKit includes a developer-friendly CLI accessible via `pwk`, `pyworkflowkit`, or `pyworkflow`:
+PyWorkflowKit includes a developer-friendly CLI accessible via `pwk`, `pyworkflowkit`, or `pyworkflow`.
+`validate`, `plan` and `run` load workflows written with the `@workflow` / `@task` decorators, not the
+`WorkflowDefinition` objects shown above:
 
 ```bash
 # Verify environment and system health
@@ -160,19 +183,30 @@ pwk doctor
 # Statically validate workflow syntax and cycle-free DAG topology
 pwk validate examples.getting_started_workflow:demo --json
 
-# Preview topological execution plan and concurrency groups
+# Preview topological execution plan
 pwk plan examples.getting_started_workflow:demo --json
 
 # Execute workflow directly from terminal with dry-run or live mode
 pwk run examples.getting_started_workflow:demo --dry-run
-pwk run examples.getting_started_workflow:demo --store sqlite:///.pwk.db
+pwk run examples.getting_started_workflow:demo --config pyworkflowkit.toml
 
 # Inspect execution run evidence, manifests, and task events
-pwk inspect <workflow-run-id> --store sqlite:///.pwk.db --json
+pwk inspect <workflow-run-id> --config pyworkflowkit.toml --json
 
-# Prune historical completed workflow runs
-pwk store prune --older-than 30d --status SUCCEEDED --store sqlite:///.pwk.db
+# Prune historical completed runs of the V2 store (preview with --dry-run)
+pwk store prune --retention-days 30 --state SUCCEEDED --db runtime.db --dry-run
 ```
+
+By default the CLI keeps runs in memory. To inspect them later, select a durable store in
+`pyworkflowkit.toml`:
+
+```toml
+[metadata]
+backend = "sqlite"
+```
+
+`pwk store prune` also keeps at most 100 runs per workflow by default, however recent they are.
+Set `--max-runs-per-workflow` (or `RetentionPolicy(max_runs_per_workflow=None)`) to change that limit.
 
 ---
 

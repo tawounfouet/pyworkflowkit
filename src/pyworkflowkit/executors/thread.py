@@ -17,6 +17,11 @@ from pyworkflowkit.diagnostics.failure import (
     Retryability,
 )
 from pyworkflowkit.errors import ExecutorShutdownError
+from pyworkflowkit.executors._common import (
+    ASYNC_HANDLER_ERROR_CODE,
+    ASYNC_HANDLER_SUMMARY,
+    discard_async_result,
+)
 from pyworkflowkit.executors.contracts import (
     CancellationCapability,
     Executor,
@@ -220,6 +225,15 @@ def _invoke(
             retryability=Retryability.NON_RETRYABLE,
             uncertainty=OutcomeUncertainty.KNOWN,
             summary=str(exc) or type(exc).__name__,
+        )
+    if discard_async_result(raw):
+        return _failure_result(
+            request,
+            error_code=ASYNC_HANDLER_ERROR_CODE,
+            category=FailureCategory.CONTRACT_VIOLATION,
+            retryability=Retryability.NON_RETRYABLE,
+            uncertainty=OutcomeUncertainty.KNOWN,
+            summary=ASYNC_HANDLER_SUMMARY,
         )
     if isinstance(raw, TaskExecutionResult):
         return raw

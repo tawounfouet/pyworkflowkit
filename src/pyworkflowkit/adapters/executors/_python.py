@@ -6,6 +6,11 @@ import logging
 from inspect import Parameter, Signature, signature
 from typing import cast
 
+from pyworkflowkit._async_guard import (
+    ASYNC_HANDLER_ERROR_CODE,
+    ASYNC_HANDLER_SUMMARY,
+    discard_async_result,
+)
 from pyworkflowkit.application.observability import LogContext, log_runtime
 from pyworkflowkit.domain.definitions import TaskDefinition
 from pyworkflowkit.domain.values import TaskResult
@@ -90,6 +95,15 @@ def invoke_python_handler(
             error_message=str(exc),
             error_category=type(exc).__name__,
         ) from exc
+
+    if discard_async_result(raw_result):
+        raise TaskExecutionError(
+            task_id=task.task_id,
+            handler_ref=task.handler_ref,
+            error_type=ASYNC_HANDLER_ERROR_CODE,
+            error_message=ASYNC_HANDLER_SUMMARY,
+            error_category="contract_violation",
+        )
 
     result = normalize_result(raw_result)
     log_runtime(logger, logging.DEBUG, "Executor invocation succeeded", context=log_context)

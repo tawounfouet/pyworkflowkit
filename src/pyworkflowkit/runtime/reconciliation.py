@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
@@ -221,6 +221,89 @@ class ReconciliationService:
             assessment=assessment,
             task_reconciliations=reconciliations,
         )
+
+    def abandon(
+        self,
+        workflow_run_id: WorkflowRunId,
+        *,
+        error_code: str,
+        message: str,
+    ) -> WorkflowRunStatus:
+        """Settle every non-terminal state of a run that no longer executes anywhere."""
+
+        run = self._metadata.get_workflow_run(workflow_run_id)
+        failure = FailureEvidence(
+            error_code=error_code,
+            category=FailureCategory.INTERNAL,
+            retryability=Retryability.UNKNOWN,
+            uncertainty=OutcomeUncertainty.UNKNOWN,
+            correlation_id=run.correlation.correlation_id,
+            workflow_run_id=str(workflow_run_id),
+            source_component="workflow_runtime.recovery",
+            message_summary=message,
+            occurred_at=self._now(),
+        )
+
+        for task_run in self._metadata.list_task_runs(workflow_run_id):
+            if task_run.status not in TASK_RUN_TERMINAL_STATUSES:
+                self._abandon_task(task_run, failure)
+
+        if run.status in WORKFLOW_TERMINAL_STATUSES:
+            return run.status
+
+        task_runs = self._metadata.list_task_runs(workflow_run_id)
+        statuses = {task_run.status for task_run in task_runs}
+        if run.status is WorkflowRunStatus.CANCELLATION_REQUESTED:
+            target = WorkflowRunStatus.CANCELLED
+        else:
+            if run.status is WorkflowRunStatus.PENDING:
+                self._transition_workflow(run, WorkflowRunStatus.RUNNING)
+            if statuses and statuses <= {
+                TaskRunStatus.SUCCEEDED,
+                TaskRunStatus.SKIPPED,
+                TaskRunStatus.REUSED,
+            }:
+                target = WorkflowRunStatus.SUCCEEDED
+            elif TaskRunStatus.TIMED_OUT in statuses:
+                target = WorkflowRunStatus.TIMED_OUT
+            else:
+                target = WorkflowRunStatus.FAILED
+        self._transition_workflow(
+            run,
+            target,
+            failure=(
+                None
+                if target is WorkflowRunStatus.SUCCEEDED
+                else _first_task_failure(task_runs) or failure
+            ),
+        )
+        return target
+
+    def _abandon_task(self, task_run: TaskRun, failure: FailureEvidence) -> None:
+        attempts = self._metadata.list_task_attempts(task_run.task_run_id)
+        if attempts and attempts[-1].status in TASK_ATTEMPT_TERMINAL_STATUSES:
+            self._repair_task_from_terminal_attempt(task_run, attempts[-1])
+            return
+
+        attempt = attempts[-1] if attempts else None
+        failure = replace(
+            failure,
+            task_run_id=str(task_run.task_run_id),
+            task_attempt_id=str(attempt.attempt_id) if attempt is not None else None,
+        )
+        if attempt is not None:
+            if attempt.status is TaskAttemptStatus.PENDING:
+                self._transition_attempt(attempt, TaskAttemptStatus.CANCELLED, failure=failure)
+            else:
+                self._transition_attempt(attempt, TaskAttemptStatus.FAILED, failure=failure)
+        if task_run.status in {
+            TaskRunStatus.PENDING,
+            TaskRunStatus.READY,
+            TaskRunStatus.BLOCKED,
+        }:
+            self._transition_task(task_run, TaskRunStatus.CANCELLED)
+        else:
+            self._transition_task(task_run, TaskRunStatus.FAILED, failure=failure)
 
     def _reconcile_task(self, task_run_id: TaskRunId) -> TaskReconciliation:
         task_run = self._metadata.get_task_run(task_run_id)

@@ -187,7 +187,7 @@ def test_in_memory_prune_by_age() -> None:
     )
 
     policy = RetentionPolicy(retention_days=30, max_runs_per_workflow=None)
-    report = store.prune_runs(policy, dry_run=False)
+    report = store.prune_runs(policy, now=NOW, dry_run=False)
 
     assert report.eligible_runs_to_prune == 1
     assert report.deleted_records.workflow_runs == 1
@@ -203,7 +203,7 @@ def test_in_memory_prune_dry_run_does_not_delete() -> None:
     _create_run(store, "W-OLD", created_at=NOW - timedelta(days=40), with_child_entities=True)
 
     policy = RetentionPolicy(retention_days=30, max_runs_per_workflow=None)
-    report = store.prune_runs(policy, dry_run=True)
+    report = store.prune_runs(policy, now=NOW, dry_run=True)
 
     assert report.dry_run is True
     assert report.eligible_runs_to_prune == 1
@@ -226,7 +226,7 @@ def test_in_memory_prune_by_workflow_quota() -> None:
 
     # Keep only 2 most recent runs per workflow
     policy = RetentionPolicy(retention_days=None, max_runs_per_workflow=2)
-    report = store.prune_runs(policy, dry_run=False)
+    report = store.prune_runs(policy, now=NOW, dry_run=False)
 
     assert report.eligible_runs_to_prune == 2
     assert report.deleted_records.workflow_runs == 2
@@ -265,7 +265,7 @@ def test_in_memory_prune_retain_failed_runs_extended_window() -> None:
         retain_failed_runs_days=40,
         prune_states=(WorkflowRunStatus.SUCCEEDED, WorkflowRunStatus.FAILED),
     )
-    report = store.prune_runs(policy, dry_run=False)
+    report = store.prune_runs(policy, now=NOW, dry_run=False)
 
     assert report.eligible_runs_to_prune == 2
     assert report.deleted_records.workflow_runs == 2
@@ -286,7 +286,7 @@ def test_in_memory_prune_filters_workflow_names() -> None:
         max_runs_per_workflow=None,
         workflow_names=("target-flow",),
     )
-    report = store.prune_runs(policy, dry_run=False)
+    report = store.prune_runs(policy, now=NOW, dry_run=False)
 
     assert report.eligible_runs_to_prune == 1
     assert report.deleted_records.workflow_runs == 1
@@ -305,7 +305,7 @@ def test_in_memory_cascade_deletion_cleans_transitions_and_attempts() -> None:
     assert initial_transitions > 0
 
     policy = RetentionPolicy(retention_days=30, max_runs_per_workflow=None)
-    report = store.prune_runs(policy, dry_run=False)
+    report = store.prune_runs(policy, now=NOW, dry_run=False)
 
     assert report.deleted_records.workflow_runs == 1
     assert report.deleted_records.task_runs == 1

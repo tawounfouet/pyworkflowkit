@@ -4,8 +4,8 @@
   "qualified_version": "2.1.0",
   "qualified_tag": "v2.1.0",
   "qualified_tag_commit": "f5fc4c8a8f258536c0d49e6f11d27ada406c9a61",
-  "target_version": "2.1.1",
-  "target_tag": "v2.1.1",
+  "target_version": "2.1.2",
+  "target_tag": "v2.1.2",
   "release_policy": "preserve-v2.1.0-tag-and-publish-remediation-as-patch",
   "publication": {
     "github_release": "pending",

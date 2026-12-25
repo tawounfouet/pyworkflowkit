@@ -170,3 +170,12 @@ def test_local_executor_does_not_wrap_keyboard_interrupt() -> None:
             handler=interrupted,
             context=context(),
         )
+
+
+def test_local_executor_rejects_async_handler_instead_of_succeeding() -> None:
+    async def handler() -> None:
+        raise AssertionError("must never run")
+
+    with pytest.raises(TaskExecutionError, match="AsyncExecutor") as caught:
+        LocalExecutor().execute(task=task(), handler=handler, context=context())
+    assert caught.value.error_type == "PWK-ASYNC-HANDLER-UNSUPPORTED"

@@ -17,8 +17,9 @@ Project: PyWorkflowKit
 Package: pyworkflowkit
 Repository: tawounfouet/pyworkflowkit
 Current qualified historical tag: 2.1.0
-Current release target: 2.1.1
-Current release state: final remediation qualification before external publication
+Latest published release: 2.1.1
+Current release target: 2.1.2
+Current release state: corrective patch awaiting qualification and publication
 Python support: 3.11 / 3.12 / 3.13
 Build tool: hatchling
 Package manager: uv

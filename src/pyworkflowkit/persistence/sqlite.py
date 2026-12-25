@@ -12,6 +12,7 @@ from sqlalchemy import URL, Engine, create_engine, delete, event, func, or_, sel
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, sessionmaker
 
+from pyworkflowkit._sqlite import configure_sqlite_connection
 from pyworkflowkit.errors import (
     DuplicateMetadataError,
     MetadataConflictError,
@@ -85,14 +86,11 @@ def _create_sqlite_engine(settings: SQLiteSettings) -> Engine:
     @event.listens_for(engine, "connect")
     def _configure_connection(dbapi_connection: Any, connection_record: Any) -> None:
         del connection_record
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("PRAGMA foreign_keys = ON")
-            cursor.execute(f"PRAGMA busy_timeout = {settings.busy_timeout_ms}")
-            if settings.wal:
-                cursor.execute("PRAGMA journal_mode = WAL")
-        finally:
-            cursor.close()
+        configure_sqlite_connection(
+            dbapi_connection,
+            busy_timeout_ms=settings.busy_timeout_ms,
+            wal=settings.wal,
+        )
 
     return engine
 
@@ -952,45 +950,45 @@ class SQLiteMetadataStore:
                     )
                     del_ext = int(cast(CursorResult[Any], res_ext).rowcount or 0)
 
-                    del_att = 0
-                    if task_run_ids:
-                        res_att = session.execute(
-                            delete(models.TaskAttemptRow).where(
-                                models.TaskAttemptRow.task_run_id.in_(task_run_ids)
-                            )
-                        )
-                        del_att = int(cast(CursorResult[Any], res_att).rowcount or 0)
-
-                    res_tr = session.execute(
-                        delete(models.TaskRunRow).where(
-                            models.TaskRunRow.workflow_run_id.in_(batch_run_ids)
+                del_att = 0
+                if task_run_ids:
+                    res_att = session.execute(
+                        delete(models.TaskAttemptRow).where(
+                            models.TaskAttemptRow.task_run_id.in_(task_run_ids)
                         )
                     )
-                    del_tr = int(cast(CursorResult[Any], res_tr).rowcount or 0)
+                    del_att = int(cast(CursorResult[Any], res_att).rowcount or 0)
 
-                    res_m = session.execute(
-                        delete(models.ManifestReferenceRow).where(
-                            models.ManifestReferenceRow.workflow_run_id.in_(batch_run_ids)
-                        )
+                res_tr = session.execute(
+                    delete(models.TaskRunRow).where(
+                        models.TaskRunRow.workflow_run_id.in_(batch_run_ids)
                     )
-                    del_m = int(cast(CursorResult[Any], res_m).rowcount or 0)
+                )
+                del_tr = int(cast(CursorResult[Any], res_tr).rowcount or 0)
 
-                    res_wf = session.execute(
-                        delete(models.WorkflowRunRow).where(
-                            models.WorkflowRunRow.run_id.in_(batch_run_ids)
-                        )
+                res_m = session.execute(
+                    delete(models.ManifestReferenceRow).where(
+                        models.ManifestReferenceRow.workflow_run_id.in_(batch_run_ids)
                     )
-                    del_wf = int(cast(CursorResult[Any], res_wf).rowcount or 0)
+                )
+                del_m = int(cast(CursorResult[Any], res_m).rowcount or 0)
 
-                    total_summary = DeletedRecordsSummary(
-                        workflow_runs=total_summary.workflow_runs + del_wf,
-                        task_runs=total_summary.task_runs + del_tr,
-                        task_attempts=total_summary.task_attempts + del_att,
-                        events=total_summary.events + del_trans,
-                        checkpoints=total_summary.checkpoints + del_cp,
-                        external_refs=total_summary.external_refs + del_ext,
-                        manifests=total_summary.manifests + del_m,
+                res_wf = session.execute(
+                    delete(models.WorkflowRunRow).where(
+                        models.WorkflowRunRow.run_id.in_(batch_run_ids)
                     )
+                )
+                del_wf = int(cast(CursorResult[Any], res_wf).rowcount or 0)
+
+                total_summary = DeletedRecordsSummary(
+                    workflow_runs=total_summary.workflow_runs + del_wf,
+                    task_runs=total_summary.task_runs + del_tr,
+                    task_attempts=total_summary.task_attempts + del_att,
+                    events=total_summary.events + del_trans,
+                    checkpoints=total_summary.checkpoints + del_cp,
+                    external_refs=total_summary.external_refs + del_ext,
+                    manifests=total_summary.manifests + del_m,
+                )
 
         return PruneReport(
             dry_run=False,

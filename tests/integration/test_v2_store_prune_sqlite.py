@@ -91,7 +91,7 @@ def test_sqlite_prune_cascade_batching_and_integrity(tmp_path: Path) -> None:
 
         # Phase 1: Dry-Run simulation with retention_days=30
         policy_30d = RetentionPolicy(retention_days=30, max_runs_per_workflow=None)
-        dry_report = store.prune_runs(policy_30d, dry_run=True)
+        dry_report = store.prune_runs(policy_30d, now=NOW, dry_run=True)
 
         assert dry_report.dry_run is True
         assert dry_report.scanned_workflows >= 2
@@ -107,7 +107,7 @@ def test_sqlite_prune_cascade_batching_and_integrity(tmp_path: Path) -> None:
         assert len(all_runs_before) == 5
 
         # Phase 2: Real execution with batch_size=2 to test chunked transactions
-        real_report = store.prune_runs(policy_30d, dry_run=False, batch_size=2)
+        real_report = store.prune_runs(policy_30d, now=NOW, dry_run=False, batch_size=2)
 
         assert real_report.dry_run is False
         assert real_report.eligible_runs_to_prune == 3
@@ -165,7 +165,7 @@ def test_sqlite_prune_quota_per_workflow(tmp_path: Path) -> None:
 
         # Keep only 2 most recent runs
         policy = RetentionPolicy(retention_days=None, max_runs_per_workflow=2)
-        report = store.prune_runs(policy, dry_run=False)
+        report = store.prune_runs(policy, now=NOW, dry_run=False)
 
         assert report.eligible_runs_to_prune == 2
         assert report.deleted_records.workflow_runs == 2
@@ -226,7 +226,7 @@ def test_sqlite_prune_workflow_filter_and_failed_runs_extension(tmp_path: Path) 
             workflow_names=("target-flow",),
             prune_states=(WorkflowRunStatus.SUCCEEDED, WorkflowRunStatus.FAILED),
         )
-        report = store.prune_runs(policy, dry_run=False)
+        report = store.prune_runs(policy, now=NOW, dry_run=False)
 
         # Only target-flow SUCCEEDED run should be pruned!
         # target-flow FAILED run is kept because 20 < 30 days

@@ -21,8 +21,11 @@ from pyworkflowkit.diagnostics.failure import (
 )
 from pyworkflowkit.errors import ExecutorShutdownError
 from pyworkflowkit.executors._common import (
+    ASYNC_HANDLER_ERROR_CODE,
+    ASYNC_HANDLER_SUMMARY,
     PythonHandler,
     bound_context,
+    discard_async_result,
     failure_result,
     resolve_handler,
     resolve_invocation_arity,
@@ -149,9 +152,20 @@ def _worker_main(
                 )
             )
         else:
-            result = (
-                raw if isinstance(raw, TaskExecutionResult) else TaskExecutionResult(output=raw)
-            )
+            if discard_async_result(raw):
+                result = failure_result(
+                    request,
+                    error_code=ASYNC_HANDLER_ERROR_CODE,
+                    category=FailureCategory.CONTRACT_VIOLATION,
+                    retryability=Retryability.NON_RETRYABLE,
+                    uncertainty=OutcomeUncertainty.KNOWN,
+                    source_component="process_executor.worker",
+                    summary=ASYNC_HANDLER_SUMMARY,
+                )
+            elif isinstance(raw, TaskExecutionResult):
+                result = raw
+            else:
+                result = TaskExecutionResult(output=raw)
 
         serialization_error = _ensure_picklable(result)
         if serialization_error is not None:
@@ -385,6 +399,10 @@ class ProcessExecutor:
                     summary="child process returned an invalid execution result",
                 )
             return result
+        except BaseException:
+            # The runtime is being interrupted: never leave the child behind.
+            self._terminate_process(process)
+            raise
         finally:
             receive_connection.close()
             process.join()

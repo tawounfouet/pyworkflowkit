@@ -61,7 +61,7 @@ pydantic>=2.13,<3
 pydantic-settings>=2.11,<3
 rich>=13.8,<16
 sqlalchemy>=2.0,<3
-typer>=0.12,<1
+typer>=0.15.4,<1
 ```
 
 This is not a dependency lock. Applications remain free to resolve compatible versions

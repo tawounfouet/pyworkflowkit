@@ -35,7 +35,7 @@ RUNTIME_DEPENDENCY_RANGES: tuple[str, ...] = (
     "pydantic-settings>=2.11,<3",
     "rich>=13.8,<16",
     "sqlalchemy>=2.0,<3",
-    "typer>=0.12,<1",
+    "typer>=0.15.4,<1",
 )
 
 OPTIONAL_EXTRA_NAMES: tuple[str, ...] = (
