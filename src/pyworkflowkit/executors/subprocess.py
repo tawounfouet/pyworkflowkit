@@ -21,6 +21,7 @@ from pyworkflowkit.errors import ExecutorShutdownError
 from pyworkflowkit.executors._common import (
     PythonHandler,
     bound_context,
+    discard_async_result,
     failure_result,
     resolve_handler,
     resolve_invocation_arity,
@@ -612,6 +613,7 @@ class SubprocessExecutor:
                 source_component="subprocess_executor",
                 summary=str(exc) or type(exc).__name__,
             )
+        discard_async_result(raw)
         if not isinstance(raw, SubprocessCommand):
             return failure_result(
                 request,

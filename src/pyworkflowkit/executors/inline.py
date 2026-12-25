@@ -12,6 +12,11 @@ from pyworkflowkit.diagnostics.failure import (
     OutcomeUncertainty,
     Retryability,
 )
+from pyworkflowkit.executors._common import (
+    ASYNC_HANDLER_ERROR_CODE,
+    ASYNC_HANDLER_SUMMARY,
+    discard_async_result,
+)
 from pyworkflowkit.executors.contracts import (
     CancellationCapability,
     Executor,
@@ -112,6 +117,13 @@ class InlineExecutor:
                 summary=str(exc) or type(exc).__name__,
             )
 
+        if discard_async_result(raw):
+            return _failure_result(
+                request,
+                error_code=ASYNC_HANDLER_ERROR_CODE,
+                category=FailureCategory.CONTRACT_VIOLATION,
+                summary=ASYNC_HANDLER_SUMMARY,
+            )
         if isinstance(raw, TaskExecutionResult):
             return raw
         return TaskExecutionResult(output=raw)
