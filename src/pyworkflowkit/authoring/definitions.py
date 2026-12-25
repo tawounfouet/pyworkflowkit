@@ -43,8 +43,15 @@ T_Input = TypeVar("T_Input", default=Any)
 T_Output = TypeVar("T_Output", default=Any)
 
 
-@dataclass(frozen=True, slots=True, weakref_slot=True)
-class TaskDefinition(Generic[T_Input, T_Output]):
+class _WeakReferenceable:
+    """Provides the slot that ``dataclass(weakref_slot=True)`` omits on some Python 3.12
+    releases (3.12.3 at least) when the class is generic."""
+
+    __slots__ = ("__weakref__",)
+
+
+@dataclass(frozen=True, slots=True)
+class TaskDefinition(_WeakReferenceable, Generic[T_Input, T_Output]):
     """Immutable declaration of exactly one workload boundary."""
 
     key: str
